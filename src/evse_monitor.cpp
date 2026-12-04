@@ -6,6 +6,10 @@
 
 #include "emonesp.h"
 #include "evse_monitor.h"
+
+#ifndef EVSE_BOOT_READ_DELAY_MS
+#define EVSE_BOOT_READ_DELAY_MS 1000
+#endif
 #include "event.h"
 #include "debug.h"
 
@@ -200,6 +204,15 @@ void EvseMonitor::evseBoot(const char *firmware)
 
   snprintf(_firmware_version, sizeof(_firmware_version), "%s", firmware);
 
+  // Give the controller a moment after its boot notification before reading
+  // its settings; reads taken immediately can return transient values.
+  _bootReadPending = true;
+  _bootReadAt = millis() + EVSE_BOOT_READ_DELAY_MS;
+  MicroTask.wakeTask(this);
+}
+
+void EvseMonitor::bootRead()
+{
   _openevse.getFaultCounters([this](int ret, long gfci_count, long nognd_count, long stuck_count)
   {
     if(RAPI_RESPONSE_OK == ret)
@@ -303,8 +316,13 @@ void EvseMonitor::updateCurrentSettings(long min_current, long max_hardware_curr
   DBUGF("min_current = %ld, pilot = %ld, max_configured_current = %ld, max_hardware_current = %ld", min_current, pilot, max_configured_current, max_hardware_current);
   _min_current = min_current;
   _max_hardware_current = max_hardware_current;
+  bool changed = _pilot != pilot || _max_configured_current != max_configured_current;
   _pilot = pilot;
   _max_configured_current = max_configured_current;
+  if(changed) {
+    // e.g. controller restarted and fell back to its saved max: let EvseManager re-apply its target
+    _settings_changed.Trigger();
+  }
 }
 
 unsigned long EvseMonitor::loop(MicroTasks::WakeReason reason)
@@ -317,6 +335,11 @@ unsigned long EvseMonitor::loop(MicroTasks::WakeReason reason)
        "UNKNOWN");
   DBUG(", _count = ");
   DBUGLN(_count);
+
+  if(_bootReadPending && (long)(millis() - _bootReadAt) >= 0) {
+    _bootReadPending = false;
+    bootRead();
+  }
 
   // unlock openevse fw compiled with BOOTLOCK
   if (isBootLocked()) {
@@ -355,6 +378,11 @@ unsigned long EvseMonitor::loop(MicroTasks::WakeReason reason)
 
   _count ++;
 
+  if(_bootReadPending) {
+    long wait = (long)(_bootReadAt - millis());
+    if(wait < 0) wait = 0;
+    if(wait < EVSE_MONITOR_POLL_TIME) return wait;
+  }
   return EVSE_MONITOR_POLL_TIME;
 }
 

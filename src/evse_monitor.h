@@ -153,6 +153,10 @@ class EvseMonitor : public MicroTasks::Task
     bool _heartbeat;
 
     char _firmware_version[32];
+
+    bool _bootReadPending = false;
+    unsigned long _bootReadAt = 0;
+    void bootRead();
     char _serial[16];
 
 #ifdef ENABLE_MCP9808

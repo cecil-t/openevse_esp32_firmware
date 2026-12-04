@@ -235,6 +235,17 @@ class EvseManager : public MicroTasks::Task
 
     bool _evaluateClaims;
     bool _evaluateTargetState;
+    bool _forcePilot;
+
+    // A forced pilot (external current command) stays pending until the
+    // controller answers it. A failed send is retried at most
+    // EVSE_FORCE_PILOT_RETRIES times, EVSE_FORCE_PILOT_RETRY_MS apart.
+    // _forcePilotGen bumps on every new forced command so a newer target
+    // replaces a pending one rather than queueing behind it.
+    bool _forcePilotInFlight = false;
+    uint8_t _forcePilotRetries = 0;
+    uint32_t _forcePilotGen = 0;
+    unsigned long _forcePilotRetryAt = 0;
 
     uint32_t _vehicleValid;
     uint32_t _vehicleUpdated;
@@ -264,7 +275,7 @@ class EvseManager : public MicroTasks::Task
 
     bool begin();
 
-    bool claim(EvseClient client, int priority, EvseProperties &target);
+    bool claim(EvseClient client, int priority, EvseProperties &target, bool force = false);
     bool release(EvseClient client);
     bool clientHasClaim(EvseClient client);
     uint8_t getClaimsVersion();

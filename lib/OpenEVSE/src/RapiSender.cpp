@@ -77,20 +77,27 @@ void RapiSender::_sendNextCmd()
 //        = 1 = command will cause buffer overflow
 void
 RapiSender::_sendCmd(const char *cmdstr) {
-  _stream->print(cmdstr);
+  // 5.1.5-seqid: a caller's own "^HH" checksum (e.g. a /r client) is dropped;
+  // our checksum below covers the whole line, including any sequence id.
+  const char *caret = strchr(cmdstr, '^');
+  size_t len = caret ? (size_t)(caret - cmdstr) : strlen(cmdstr);
+  _stream->write((const uint8_t *)cmdstr, len);
   dbgprint(cmdstr);
 
-  const char *s = cmdstr;
   uint8_t chk = 0;
-  while (*s) {
-    chk ^= *(s++);
+  for (size_t i = 0; i < len; i++) {
+    chk ^= cmdstr[i];
   }
 
   // 5.1.5-seqid: if the caller already put its own sequence id on the end
   // (" :HH", e.g. a /r pass-through client), use it as-is instead of adding a
   // second one, and expect that id in the reply.
+  if (len >= 3 && !strncmp(cmdstr, "$GV", 3) && (len == 3 || cmdstr[3] == ' '))
+    _flags |= RSF_CMD_IS_VERSION;
+  else
+    _flags &= ~RSF_CMD_IS_VERSION;
+
   bool addSeq = true;
-  size_t len = strlen(cmdstr);
   if (_sequenceIdEnabled() && len >= 4 &&
       cmdstr[len-4] == ' ' && cmdstr[len-3] == ESRAPI_SOS &&
       isxdigit((unsigned char)cmdstr[len-2]) && isxdigit((unsigned char)cmdstr[len-1])) {
@@ -171,10 +178,27 @@ RapiSender::_tokenize() {
   // command replies ($OK/$NK) reject it if it isn't the id we just sent.
   // Async events ($ST/$AT/...) and controller-initiated commands ($WF...) are
   // not replies to us, so their id (if any) is just dropped.
-  if (_tokenCnt > 1 && _tokens[_tokenCnt-1][0] == ESRAPI_SOS) {
+  bool isReply = _tokenCnt > 0 &&
+    (!strcmp(_tokens[0], "$OK") || !strcmp(_tokens[0], "$NK"));
+  bool hasSeq = _tokenCnt > 1 && _tokens[_tokenCnt-1][0] == ESRAPI_SOS;
+  if (_sequenceIdEnabled() && isReply && !hasSeq) {
+    if (!(_flags & RSF_SEQUENCE_ID_SEEN) && (_flags & RSF_CMD_IS_VERSION)) {
+      // No id on the reply to the initial version query: this controller
+      // does not support ids (RAPI < 3.0). Turn id checking off for this
+      // session and accept the reply.
+      enableSequenceId(0);
+    } else {
+      // Any other id-less reply cannot be matched to the command we sent.
+#ifdef DBG
+      dbgprintln("missing seqid");
+#endif
+      _tokenCnt = 0;
+      return RAPI_RESPONSE_BAD_SEQUENCE_ID;
+    }
+  }
+  if (hasSeq) {
     uint8_t seqid = htou8(_tokens[_tokenCnt-1] + 1);
     _tokenCnt--;
-    bool isReply = !strcmp(_tokens[0], "$OK") || !strcmp(_tokens[0], "$NK");
     if (_sequenceIdEnabled() && isReply && seqid != _sequenceId) {
 #ifdef DBG
       dbgprint("bad seqid ");
@@ -182,6 +206,8 @@ RapiSender::_tokenize() {
 #endif
       _tokenCnt = 0;
       return RAPI_RESPONSE_BAD_SEQUENCE_ID;
+    }    if (isReply) {
+      _flags |= RSF_SEQUENCE_ID_SEEN;
     }
   }
 
@@ -207,6 +233,16 @@ RapiSender::sendCmd(const char *cmdstr, RapiCommandCompleteHandler callback, uns
 
 void
 RapiSender::sendCmd(String &cmdstr, RapiCommandCompleteHandler callback, unsigned long timeout) {
+  if(_sequenceIdEnabled()) {
+    int caret = cmdstr.indexOf('^');
+    int len = caret >= 0 ? caret : cmdstr.length();
+    if(len >= 4 && cmdstr.substring(len - 4, len) == " :00") {
+      if(nullptr != callback) {
+        callback(RAPI_RESPONSE_BAD_SEQUENCE_ID);
+      }
+      return;
+    }
+  }
   CommandItem cmd = {
     cmdstr,
     callback,
@@ -337,11 +373,20 @@ RapiSender::_waitForResult(unsigned long timeout) {
 void
 RapiSender::enableSequenceId(uint8_t tf) {
   if (tf) {
-    _sequenceId = (uint8_t) millis();   // seed with random number
+    // Random start, so a reply left over from before a restart is unlikely
+    // to carry the id of our first commands.
+#if defined(ESP32)
+    _sequenceId = (uint8_t) esp_random();
+#elif defined(ESP8266)
+    _sequenceId = (uint8_t) RANDOM_REG32;
+#else
+    _sequenceId = (uint8_t) (micros() ^ (millis() >> 3));
+#endif
+    if (_sequenceId == RAPI_INVALID_SEQUENCE_ID) _sequenceId = 1;
     _flags |= RSF_SEQUENCE_ID_ENABLED;
   } else {
     _sequenceId = RAPI_INVALID_SEQUENCE_ID;
-    _flags &= ~RSF_SEQUENCE_ID_ENABLED;
+    _flags &= ~(RSF_SEQUENCE_ID_ENABLED | RSF_SEQUENCE_ID_SEEN);
   }
 }
 

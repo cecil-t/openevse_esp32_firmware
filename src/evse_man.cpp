@@ -5,6 +5,13 @@
 #include <openevse.h>
 
 #include "evse_man.h"
+
+#ifndef EVSE_FORCE_PILOT_RETRIES
+#define EVSE_FORCE_PILOT_RETRIES 2
+#endif
+#ifndef EVSE_FORCE_PILOT_RETRY_MS
+#define EVSE_FORCE_PILOT_RETRY_MS 2000
+#endif
 #include "debug.h"
 
 #include "event_log.h"
@@ -127,6 +134,7 @@ EvseManager::EvseManager(Stream &port, EventLog &eventLog) :
   _hasClaims(false),
   _sleepForDisable(true),
   _evaluateClaims(true),
+  _forcePilot(false),
   _evaluateTargetState(false),
   _vehicleValid(0),
   _vehicleUpdated(0),
@@ -285,10 +293,40 @@ bool EvseManager::setTargetState(EvseProperties &target)
   }
   DBUGVAR(charge_current);
 
-  if(charge_current != _monitor.getPilot())
+  if(_forcePilot && !_forcePilotInFlight &&
+     (long)(millis() - _forcePilotRetryAt) >= 0)
+  {
+    DBUGF("Set pilot to %d (forced)", charge_current);
+    _forcePilotInFlight = true;
+    uint32_t gen = _forcePilotGen;
+    _monitor.setPilot(charge_current, true, [this, gen](int ret)
+    {
+      _forcePilotInFlight = false;
+      if(gen != _forcePilotGen) {
+        // A newer forced target arrived while this one was in flight
+        MicroTask.wakeTask(this);
+        return;
+      }
+      if(RAPI_RESPONSE_OK == ret || RAPI_RESPONSE_NK == ret) {
+        // The controller answered; NK means it clamped/refused, which a
+        // re-send would not change.
+        _forcePilot = false;
+      } else if(_forcePilotRetries > 0) {
+        _forcePilotRetries--;
+        _forcePilotRetryAt = millis() + EVSE_FORCE_PILOT_RETRY_MS;
+        DBUGF("EVSE: forced pilot not confirmed (%d), retrying", ret);
+        MicroTask.wakeTask(this);
+      } else {
+        _forcePilot = false;
+        DEBUG_PORT.printf("EVSE: forced pilot not confirmed (%d), giving up\n", ret);
+      }
+    });
+    changeMade = true;
+  }
+  else if(!_forcePilot && charge_current != _monitor.getPilot())
   {
     DBUGF("Set pilot to %d", charge_current);
-    _monitor.setPilot(charge_current);
+    _monitor.setPilot(charge_current, false);
     changeMade = true;
   }
 
@@ -405,6 +443,16 @@ unsigned long EvseManager::loop(MicroTasks::WakeReason reason)
     _evaluateTargetState = false;
     setTargetState(_targetProperties);
   }
+
+  // A forced pilot waiting to be retried
+  if(_forcePilot && !_forcePilotInFlight) {
+    long wait = (long)(_forcePilotRetryAt - millis());
+    if(wait <= 0) {
+      _evaluateTargetState = true;
+      return 0;
+    }
+    return wait;
+  }
   return MicroTask.Infinate;
 }
 
@@ -416,7 +464,7 @@ bool EvseManager::begin()
   return true;
 }
 
-bool EvseManager::claim(EvseClient client, int priority, EvseProperties &target)
+bool EvseManager::claim(EvseClient client, int priority, EvseProperties &target, bool force)
 {
   Claim *slot = NULL;
 
@@ -447,6 +495,16 @@ bool EvseManager::claim(EvseClient client, int priority, EvseProperties &target)
           event["override_version"] = manual.setVersion(manual.getVersion() + 1);
       }
       event_send(event);
+    }
+    if(force)
+    {
+      // External command: always re-send the current to the controller, even if unchanged
+      _forcePilot = true;
+      _forcePilotGen++;
+      _forcePilotRetries = EVSE_FORCE_PILOT_RETRIES;
+      _forcePilotRetryAt = millis();
+      _evaluateClaims = true;
+      MicroTask.wakeTask(this);
     }
     return true;
   }
