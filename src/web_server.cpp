@@ -2,6 +2,7 @@
 #undef ENABLE_DEBUG
 #endif
 
+#include <esp_heap_caps.h>
 #include <Arduino.h>
 #include <Update.h>
 #include "certificates.h"
@@ -229,6 +230,10 @@ void buildStatus(DynamicJsonDocument &doc) {
   doc["ohm_hour"] = ohm_hour;
 
   doc["free_heap"] = ESPAL.getFreeHeap();
+  // WEB-22 research: largest free block and low-water mark, to tell fragmentation from total shortage
+  // same capabilities mbedTLS allocates from (CONFIG_MBEDTLS_INTERNAL_MEM_ALLOC)
+  doc["max_alloc_heap"] = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+  doc["min_free_heap"] = ESP.getMinFreeHeap();
 
   doc["comm_sent"] = rapiSender.getSent();
   doc["comm_success"] = rapiSender.getSuccess();
